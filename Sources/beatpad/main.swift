@@ -82,6 +82,14 @@ Options:
   --any-output       allow built-in trackpad with any audio output (lid must be open)
   --external         use an external Magic Trackpad
 
+While playing (in a terminal):
+  ↑ ↓ or + -         stronger / weaker by 5%
+  ← → or [ ]         haptics earlier / later by 10 ms
+  space              mute / unmute haptics; audio keeps playing
+  k                  toggle kicks only
+  ?                  show the keys
+  q or Ctrl-C        quit; changed settings are printed as flags
+
 Development:
   --selftest            check analysis and scheduling; no audio or motor
   --write-test-track PATH  write a synthetic 12-second WAV
@@ -251,9 +259,9 @@ if options.metronome {
     let url = URL(fileURLWithPath: path), audio = load(url)
     if options.start >= audio.duration { usageError("--start must be less than the audio duration") }
     let result = analyze(audio.mono, sr: audio.sr, sensitivity: options.sensitivity, mode: options.mode, bpm: options.bpm)
-    let hits = result.hits.filter { !options.kickOnly || $0.kind == .kick }
+    let hits = result.hits
     if options.dryRun {
         if let bpm = result.bpm { print(String(format: "Tempo: %.1f bpm", bpm)) }
-        printHits(hits, startSec: options.start)
+        printHits(hits.filter { !options.kickOnly || $0.kind == .kick }, startSec: options.start)
     } else { playback(file: audio.file, buffer: nil, duration: audio.duration, name: url.lastPathComponent, hits: hits, options: options, bpm: result.bpm, dynamicsGains: options.dynamics ? fileDynamics(audio.mono, rate: audio.sr, hits: hits, range: options.dynamicsRange) : nil) }
 }

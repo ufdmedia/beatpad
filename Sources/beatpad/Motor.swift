@@ -74,6 +74,7 @@ func noTrackpad(_ found: Bool) -> Never {
 }
 
 func openMotor() -> CFTypeRef {
+    requireSingleInstance()
     guard let createList, let getID, let actuatorCreate, let actuatorOpen, actuatorClose != nil, isBuiltIn != nil, actuationCreate != nil, actuationPlay != nil else {
         fail("This version of macOS doesn't have the trackpad functions this needs. It requires macOS 13+; live capture requires macOS 14.2+.")
     }

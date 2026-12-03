@@ -20,6 +20,7 @@ func printHits(_ hits: [Hit], startSec: Double) {
 }
 func playback(file: AVAudioFile?, buffer: AVAudioPCMBuffer?, duration: Double, name: String, hits: [Hit], options: Options, bpm: Double? = nil, dynamicsGains: [Double]? = nil) {
     let volume = OutputVolume(following: options.followVolume, anyOutput: options.anyOutput, externalTrackpad: options.external)
+    let controls = LiveControls(options: options)
     let engine = AVAudioEngine(), player = AVAudioPlayerNode()
     engine.attach(player)
     let format = file?.processingFormat ?? buffer!.format
@@ -67,13 +68,12 @@ func playback(file: AVAudioFile?, buffer: AVAudioPCMBuffer?, duration: Double, n
         player.stop(); engine.stop()
         if let motor { _ = actuatorClose?(motor) }
         motorPointer = nil; motor = nil
-        print("")
     }
-    let indices = hits.indices.filter { hits[$0].time >= options.start && (!options.kickOnly || hits[$0].kind == .kick) }
+    let indices = hits.indices.filter { hits[$0].time >= options.start }
     let selected = indices.map { hits[$0] }
     let selectedGains = indices.map { dynamicsGains?[$0] ?? 1 }
     let tempoSummary = bpm.map { String(format: " · ~%.0f bpm", $0) } ?? ""
-    print("\(name) · \(timestamp(duration))\(tempoSummary) · kicks \(selected.filter { $0.kind == .kick }.count) · accents \(selected.filter { $0.kind == .accent }.count) · dynamics \(options.dynamics && !options.metronome ? "on" : "off") · following volume \(options.followVolume ? "on" : "off") · rest your fingertips lightly on the trackpad")
+    print("\(name) · \(timestamp(duration))\(tempoSummary) · kicks \(selected.filter { $0.kind == .kick }.count) · accents \(options.kickOnly ? 0 : selected.filter { $0.kind == .accent }.count) · dynamics \(options.dynamics && !options.metronome ? "on" : "off") · following volume \(options.followVolume ? "on" : "off") · rest your fingertips lightly on the trackpad")
     let latency = engine.outputNode.presentationLatency
     print(String(format: "Output presentation latency: %.3f ms", latency * 1000))
     let startHost = hostTime(mach_absolute_time(), plus: 0.25)
@@ -81,23 +81,30 @@ func playback(file: AVAudioFile?, buffer: AVAudioPCMBuffer?, duration: Double, n
     let done = DispatchSemaphore(value: 0)
     let thread = Thread {
         defer { done.signal() }
-        let starts = selected.map { hostTime(startHost, plus: $0.time - options.start + latency + options.offsetMs / 1000) }
+        // Read the settings per hit, so key presses apply from the next one.
         for i in selected.indices {
             if stopRequested { break }
-            let hitHost = starts[i]
+            let settings = controls.current
+            func startTime(_ hit: Hit) -> UInt64 {
+                hostTime(startHost, plus: hit.time - options.start + latency + settings.offsetMs / 1000)
+            }
+            if settings.kickOnly && selected[i].kind == .accent { continue }
+            let hitHost = startTime(selected[i])
             if Double(mach_absolute_time()) - Double(hitHost) > 0.020 * ticksPerSecond { continue }
             waitUntil(hitHost)
             if stopRequested { break }
             if Double(mach_absolute_time()) - Double(hitHost) > 0.020 * ticksPerSecond { continue }
-            let cutoff = i + 1 < starts.count ? hostTime(starts[i + 1], plus: -voiceGap) : UInt64.max
-            let master = options.level * selectedGains[i] * volume.gain
-            guard volume.haptics.allowed, shouldActuate(effectiveLevel(master: master, dynamics: 1, volume: 1, shaping: hitShaping(selected[i]))) else { continue }
+            let next = selected[(i + 1)...].first { !settings.kickOnly || $0.kind == .kick }
+            let cutoff = next.map { hostTime(startTime($0), plus: -voiceGap) } ?? UInt64.max
+            let master = controls.current.level * selectedGains[i] * volume.gain
+            guard volume.haptics.allowed, !controls.current.muted, shouldActuate(effectiveLevel(master: master, dynamics: 1, volume: 1, shaping: hitShaping(selected[i]))) else { continue }
             state.fired(selected[i])
-            voice(selected[i], master: master, cutoff: cutoff) { volume.haptics.allowed }
+            voice(selected[i], master: master, cutoff: cutoff) { volume.haptics.allowed && !controls.current.muted }
         }
     }
     thread.qualityOfService = .userInteractive
     thread.start()
+    controls.start()
     let endHost = hostTime(startHost, plus: duration - options.start + latency + 0.3)
     while !stopRequested && mach_absolute_time() < endHost {
         let policy = volume.haptics
@@ -107,13 +114,15 @@ func playback(file: AVAudioFile?, buffer: AVAudioPCMBuffer?, duration: Double, n
         }
         let elapsed = max(0, (Double(mach_absolute_time()) - Double(startHost)) / ticksPerSecond - latency)
         let live = state.snapshot()
-        print("\r▶ \(timestamp(min(duration, options.start + elapsed))) / \(timestamp(duration))   kicks \(live.kicks)  accents \(live.accents)   \(live.flash)   ", terminator: "")
-        fflush(stdout)
+        printStatus(["▶ \(timestamp(min(duration, options.start + elapsed))) / \(timestamp(duration)) \(live.flash)"] + controls.current.summary
+                        + ["kicks \(live.kicks) accents \(live.accents)"])
         usleep(50_000)
     }
     state.stop()
     player.stop(); engine.stop()
     // The worker must finish before the actuator is closed, even on Ctrl-C.
     done.wait()
+    print("")
+    controls.finish()
 }
 
