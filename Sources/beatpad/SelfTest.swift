@@ -325,7 +325,8 @@ func selftest() -> Int32 {
     let checksK = staleAudioSelftest()
     let checksL = audioAppGroupingSelftest()
     let checksM = outputPolicySelftest()
-    return (checks + checksB + checksC + checksD + checksE + checksF + checksG + checksH + checksI + checksJ + checksK + checksL + checksM).allSatisfy { $0 } ? 0 : 1
+    let checksN = controlsSelftest()
+    return (checks + checksB + checksC + checksD + checksE + checksF + checksG + checksH + checksI + checksJ + checksK + checksL + checksM + checksN).allSatisfy { $0 } ? 0 : 1
 }
 // Mature memory, no silence, and a deliberately non-aligned first beat.
 func spliceSelftest() -> [Bool] {
@@ -927,4 +928,37 @@ func outputPolicySelftest() -> [Bool] {
         print("\(ok ? "PASS" : "FAIL") \(label)")
     }
     return checks + schedulerChecks
+}
+
+func controlsSelftest() -> [Bool] {
+    print("\nScenario N (keyboard controls, status line, single instance)")
+    var checks: [Bool] = []
+    func check(_ ok: Bool, _ label: String) { checks.append(ok); print("\(ok ? "PASS" : "FAIL") \(label)") }
+    let arrows: [UInt8] = [0x1B, 0x5B, 0x41, 0x1B, 0x5B, 0x42, 0x1B, 0x4F, 0x43, 0x1B, 0x5B, 0x44]
+    check(controlKeys(arrows) == [.stronger, .weaker, .later, .earlier], "arrow keys decode, including several in one read")
+    check(controlKeys(Array("+=-][ k?hq".utf8)) == [.stronger, .stronger, .weaker, .later, .earlier, .mute, .kickOnly, .help, .help, .quit], "plain keys decode")
+    check(controlKeys([0x1B] + Array("[1;2A".utf8) + [0x1B] + Array("[3~".utf8) + [0x1B]) == [] && controlKeys(Array("xyz\n".utf8)) == [], "unknown keys and sequences do nothing")
+    var settings = ControlSettings(level: 0.5, offsetMs: 0, kickOnly: false)
+    for _ in 0..<30 { settings.apply(.weaker) }
+    let floorOK = settings.level == 0
+    for _ in 0..<30 { settings.apply(.stronger) }
+    check(floorOK && settings.level == 1, "strength stays within 0…1")
+    for _ in 0..<14 { settings.apply(.weaker) }
+    for _ in 0..<16 { settings.apply(.later) }
+    settings.apply(.kickOnly)
+    check(settings.flags == "--level 0.3 --offset-ms 160 --kick-only", "settings print as reusable flags")
+    settings.apply(.mute); let muted = settings.muted; settings.apply(.mute)
+    check(muted && !settings.muted && settings.level == 0.3, "mute toggles without losing strength")
+    let parts = ["◉ Music", "locked 112 bpm", "strength 50%", "thumps 67 ticks 83"]
+    check((1...80).allSatisfy { fitStatus(parts, width: $0).count < $0 } && fitStatus(parts, width: 26) == "◉ Music · locked 112 bpm"
+        && fitStatus(["paused", String(repeating: "x", count: 90), "muted"], width: 40) == "paused · muted"
+        && fitStatus(["音楽音楽"], width: 6) == "音楽", "status line never fills the terminal width")
+    let path = FileManager.default.temporaryDirectory.appendingPathComponent("beatpad-selftest-\(UUID().uuidString).lock").path
+    defer { unlink(path) }
+    let first = acquireInstanceLock(path: path), second = acquireInstanceLock(path: path)
+    if let first, first >= 0 { close(first) }
+    let third = acquireInstanceLock(path: path)
+    check((first ?? -1) >= 0 && second == nil && (third ?? -1) >= 0, "second instance is refused until the first releases the lock")
+    if let third, third >= 0 { close(third) }
+    return checks
 }

@@ -11,15 +11,15 @@ final class LiveRuntime: @unchecked Sendable {
     private let melody: LiveMelody?
     private let lock = NSLock()
     private let workers = DispatchGroup()
-    private let mapping: Double, options: Options
-    private let volume: OutputVolume
+    private let latency: Double, options: Options
+    private let volume: OutputVolume, controls: LiveControls
     private var lastIntensity = 0.0
-    init(rate: Double, latency: Double, options: Options, volume: OutputVolume) throws {
-        self.volume = volume
+    init(rate: Double, latency: Double, options: Options, volume: OutputVolume, controls: LiveControls) throws {
+        self.volume = volume; self.controls = controls
         input = LiveInputRing(rate: rate)
         melody = try options.melody ? LiveMelody(sampleRate: rate) : nil
         tracker = try LiveTracker(sampleRate: rate, sensitivity: options.sensitivity, forcedBpm: options.bpm, dynamicsEnabled: options.dynamics, dynamicsRange: options.dynamicsRange)
-        mapping = latency + options.offsetMs / 1000; self.options = options
+        self.latency = latency; self.options = options
     }
     private func audioIsFresh(at time: Double) -> Bool {
         let generation = tracker.resetGeneration
@@ -50,27 +50,30 @@ final class LiveRuntime: @unchecked Sendable {
             var scheduler = LiveHapticScheduler(melodyOnly: self.options.melodyOnly, kickOnly: self.options.kickOnly)
             while !stopRequested {
                 let now = Double(mach_absolute_time()) / ticksPerSecond
-                let audioNow = now - self.mapping
+                let settings = self.controls.current
+                let mapping = self.latency + settings.offsetMs / 1000
+                scheduler.kickOnly = settings.kickOnly
+                let audioNow = now - mapping
                 self.lock.lock()
                 let audioFresh = self.audioIsFresh(at: now)
                 let p = self.tracker.beatPeriod
-                let planned = audioFresh ? self.tracker.plan(after: max(scheduler.lastBeat - self.mapping + 0.25 * p, audioNow - 0.020)) : nil
-                let beat = planned.map { PlannedBeat(time: $0.time + self.mapping, kind: $0.kind, strength: $0.strength) }
+                let planned = audioFresh ? self.tracker.plan(after: max(scheduler.lastBeat - mapping + 0.25 * p, audioNow - 0.020)) : nil
+                let beat = planned.map { PlannedBeat(time: $0.time + mapping, kind: $0.kind, strength: $0.strength) }
                 let dynamicsGain = self.tracker.dynamicsGain
                 let detected = self.melody?.current ?? (time: audioNow, hz: nil, strength: 0)
                 self.lock.unlock()
                 // Stale capture must not sustain the last note indefinitely.
                 let fresh = audioFresh && audioNow - detected.time <= 0.100
                 let melody: MelodyFrame = (detected.time, fresh ? detected.hz.map { $0 * pow(2, Double(self.options.melodyOctave)) } : nil,
-                    self.options.level * self.options.melodyLevel * detected.strength * dynamicsGain * self.volume.gain)
-                switch scheduler.nextAction(now: now, nextBeat: beat, melody: melody, allowed: self.volume.haptics.allowed) {
+                    settings.level * self.options.melodyLevel * detected.strength * dynamicsGain * self.volume.gain)
+                switch scheduler.nextAction(now: now, nextBeat: beat, melody: melody, allowed: self.volume.haptics.allowed && !settings.muted) {
                 case .wait(let until):
                     waitUntil(hostTime(0, plus: until), spinMargin: 0)
                 case .playMelody(let hz, let duration, let level):
                     self.lock.lock()
                     let stillFresh = self.audioIsFresh(at: Double(mach_absolute_time()) / ticksPerSecond)
                     self.lock.unlock()
-                    guard stillFresh, self.volume.haptics.allowed, !stopRequested else {
+                    guard stillFresh, self.volume.haptics.allowed, !self.controls.current.muted, !stopRequested else {
                         scheduler.thumpFinished(at: Double(mach_absolute_time()) / ticksPerSecond)
                         continue
                     }
@@ -87,13 +90,13 @@ final class LiveRuntime: @unchecked Sendable {
                         continue
                     }
                     let dynamicsGain = self.tracker.dynamicsGain
-                    let next = self.tracker.plan(after: beat.time - self.mapping + 0.25 * p)
+                    let next = self.tracker.plan(after: beat.time - mapping + 0.25 * p)
                     self.lock.unlock()
-                    let cutoff = min(fire + 0.25, (next?.time).map { $0 + self.mapping - 0.002 } ?? fire + 0.25)
-                    let hit = Hit(time: beat.time - self.mapping, kind: beat.kind!, strength: beat.strength)
-                    let master = self.options.level * dynamicsGain * self.volume.gain
+                    let cutoff = min(fire + 0.25, (next?.time).map { $0 + mapping - 0.002 } ?? fire + 0.25)
+                    let hit = Hit(time: beat.time - mapping, kind: beat.kind!, strength: beat.strength)
+                    let master = self.controls.current.level * dynamicsGain * self.volume.gain
                     let intensity = effectiveLevel(master: master, dynamics: 1, volume: 1, shaping: hitShaping(hit))
-                    guard self.volume.haptics.allowed, shouldActuate(intensity) else {
+                    guard self.volume.haptics.allowed, !self.controls.current.muted, shouldActuate(intensity) else {
                         scheduler.thumpFinished(at: Double(mach_absolute_time()) / ticksPerSecond)
                         continue
                     }
@@ -101,7 +104,7 @@ final class LiveRuntime: @unchecked Sendable {
                     state.fired(hit)
                     voice(hit, master: master, cutoff: hostTime(0, plus: cutoff)) {
                         self.lock.lock(); defer { self.lock.unlock() }
-                        return self.volume.haptics.allowed && self.audioIsFresh(at: Double(mach_absolute_time()) / ticksPerSecond)
+                        return self.volume.haptics.allowed && !self.controls.current.muted && self.audioIsFresh(at: Double(mach_absolute_time()) / ticksPerSecond)
                     }
                     scheduler.thumpFinished(at: Double(mach_absolute_time()) / ticksPerSecond)
                 }
@@ -126,6 +129,7 @@ final class LiveRuntime: @unchecked Sendable {
 @available(macOS 14.2, *)
 func listen(options: Options) {
     let volume = OutputVolume(following: options.followVolume, anyOutput: options.anyOutput, externalTrackpad: options.external)
+    let controls = LiveControls(options: options)
     var tap: AudioObjectID = 0, aggregate: AudioObjectID = 0, captureDevice: AudioObjectID = 0
     var proc: AudioDeviceIOProcID?
     var started = false
@@ -147,7 +151,7 @@ func listen(options: Options) {
         }
         try LiveTracker.validateTempo(options.bpm, sampleRate: format.mSampleRate)
         if options.live {
-            live = try LiveRuntime(rate: format.mSampleRate, latency: latency, options: options, volume: volume)
+            live = try LiveRuntime(rate: format.mSampleRate, latency: latency, options: options, volume: volume, controls: controls)
         }
     }
     let isInput = options.input != nil
@@ -278,6 +282,7 @@ func listen(options: Options) {
         }
         if !isInput { print("Capture path: \(composed ? "composed (output inputs disabled)" : "tap-only")") }
         runtime?.start()
+        if runtime != nil { controls.start() }
         let start = now()
         var lastNonzero = start, microphoneWarned = false
         while !stopRequested && (options.seconds == nil || now() - start < options.seconds!) {
@@ -292,10 +297,13 @@ func listen(options: Options) {
                 let (trackingStatus, db, intensity) = runtime.display(), hits = state.snapshot()
                 let waitingStatus = options.app == nil && options.input == nil ? "waiting for system audio…" : "waiting for \(label) audio…"
                 let policy = volume.haptics
-                let status = !policy.allowed ? "paused — \(policy.reason ?? "output unavailable")" :
-                    (runtime.input.callbackAge > liveNoCallbackSeconds ? waitingStatus : trackingStatus)
-                print("\r◉ \(label) · \(status) · \(hits.flash) · thumps \(hits.kicks) ticks \(hits.accents) · level \(levelBar(db, cells: 8)) · int \(String(repeating: "▇", count: Int((intensity * 5).rounded())))\(String(repeating: "▁", count: 5 - Int((intensity * 5).rounded()))) \(Int((intensity * 100).rounded()))% · \(timestamp(now() - start))   ", terminator: "")
-                fflush(stdout); usleep(50_000); continue
+                let status = !policy.allowed ? ["paused", policy.reason ?? "output unavailable"] :
+                    [runtime.input.callbackAge > liveNoCallbackSeconds ? waitingStatus : trackingStatus]
+                let bars = Int((intensity * 5).rounded())
+                printStatus(["◉ \(label) \(hits.flash)"] + status.prefix(1) + controls.current.summary + status.dropFirst()
+                            + ["thumps \(hits.kicks) ticks \(hits.accents)", timestamp(now() - start), "level \(levelBar(db, cells: 8))",
+                             "int \(String(repeating: "▇", count: bars))\(String(repeating: "▁", count: 5 - bars)) \(Int((intensity * 100).rounded()))%"])
+                usleep(50_000); continue
             }
             let stats = accumulator.snapshot(resetWindow: true)
             let count = Double(max(1, stats.windowFrames))
@@ -308,6 +316,7 @@ func listen(options: Options) {
         print("")
     } catch { problem = String(describing: error) }
     live?.finish()
+    controls.finish()
     // Try every teardown step, even if an earlier teardown step fails.
     func cleanupStatus(_ status: OSStatus, _ step: String) {
         if status != noErr {

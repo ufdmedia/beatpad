@@ -51,6 +51,23 @@ can hear the trackpad's own tones.
 Use the metronome to tune timing. If the thump comes before the click, raise
 `--offset-ms`; positive values make haptics later. Ctrl-C stops playback.
 
+## Controls
+
+In a terminal, adjust haptics while a file, the metronome or live mode is playing:
+
+| Key | Action |
+| --- | --- |
+| `↑` `↓` or `+` `-` | Stronger / weaker by 5%. |
+| `←` `→` or `[` `]` | Haptics earlier / later by 10 ms. |
+| `space` | Mute or unmute haptics; audio keeps playing. |
+| `k` | Toggle kicks only. |
+| `?` | Show the keys. |
+| `q` or Ctrl-C | Quit. |
+
+On exit, changed settings are printed as flags to reuse. Keys are ignored when input or
+output is not a terminal. Only one copy can drive a trackpad at a time; a second one
+exits with a message.
+
 ## When the trackpad moves
 
 The built-in trackpad runs only while sound goes to the built-in speakers and the
@@ -117,7 +134,8 @@ pitches and turns them into brief motor tones between beats.
 
 ## Privacy
 
-Nothing is recorded, saved, or sent during playback or capture. There is no network
+No audio is recorded, saved, or sent during playback or capture. An empty lock file in
+the user's temporary directory prevents two copies from running at once. There is no network
 access at all. Analysis uses temporary in-memory audio buffers. System/app capture
 needs macOS **Screen & System Audio Recording** permission for your terminal app;
 it captures audio, not the screen. Microphone/input capture needs **Microphone**
